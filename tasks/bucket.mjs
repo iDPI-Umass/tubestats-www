@@ -1,7 +1,9 @@
-import * as S3 from "@dashkite/dolores/bucket";
+import { Ensemble } from "ensemble";
+
+const s3 = new Ensemble.S3();
 
 const checkBucket = async function ( bucket ) {
-  const exists = await S3.hasBucket( bucket.name );
+  const exists = await s3.hasBucket( bucket.name );
 
   if ( exists !== true ) {
     throw new Error( `Bucket ${ bucket.name } is not configured.` );
@@ -16,10 +18,13 @@ const check = async function ( config ) {
 
 
 const deployBucket = async function ( bucket ) {
-  await S3.putBucket( bucket.name );
+  await s3.putBucket( bucket.name );
+
+  // Ensure public bucket policies are permitted before applying website policy.
+  await s3.deletePublicAccessBlock( bucket.name );
 
   // Place the bucket into website mode.
-  await S3.putBucketPolicy( bucket.name, {
+  await s3.putBucketPolicy( bucket.name, {
     Version: "2012-10-17",
     Statement: [{
       Sid: "Web Site Access",
@@ -31,9 +36,9 @@ const deployBucket = async function ( bucket ) {
   });
 
   if ( bucket.website != null ) {
-    await S3.putBucketWebsite( bucket.name, bucket.website );
+    await s3.putBucketWebsite( bucket.name, bucket.website );
   } else if ( bucket.redirect != null ) {
-    await S3.putBucketRedirect( bucket.name, bucket.redirect );
+    await s3.putBucketRedirect( bucket.name, bucket.redirect );
   }
 };
 
@@ -45,8 +50,8 @@ const deploy = async function ( config ) {
 
 
 const teardownBucket = async function ( bucket ) {
-  await S3.emptyBucket( bucket.name );
-  await S3.deleteBucket( bucket.name );
+  await s3.emptyBucket( bucket.name );
+  await s3.deleteBucket( bucket.name );
 };
 
 const teardown = async function ( config ) {
@@ -56,19 +61,20 @@ const teardown = async function ( config ) {
 };
 
 
-// Peforms an optimized sync with the site's S3 bucket. This will target differences
+// Performs an optimized sync with the site's S3 bucket. This will target differences
 // in the S3 bucket relative to the local directory. Local directory is authoritative.
-const sync = async function( config, files ) {
-  const bucket = config.buckets[0].name
-  const ignore = config.buckets[0].ignore ?? [];
+const sync = async function ( config, files ) {
+  const bucket = config[ "bucket-sync" ]?.bucket ?? config.buckets[ 0 ].name;
+  const bucketConfig = config.buckets.find( entry => entry.name === bucket ) ?? config.buckets[ 0 ];
+  const ignore = bucketConfig?.ignore ?? [];
   const operations = [];
 
-  // first, get a dictionary of published items
+  // First, get a dictionary of published items.
   const published = {};
-  let objects = await S3.listObjects( bucket );
-  objects = objects.filter( o => {
+  let objects = await s3.listObjects( bucket );
+  objects = objects.filter( object => {
     for ( const prefix of ignore ) {
-      if ( o.Key.startsWith(prefix) ) {
+      if ( object.Key.startsWith( prefix ) ) {
         return false;
       }
     }
@@ -80,13 +86,12 @@ const sync = async function( config, files ) {
       ETag: JSON.parse( object.ETag )
     });
   }
-  
-  
-  // next, iterate thru the filesystem looking for differences.
+
+  // Next, iterate through the filesystem looking for differences.
   for ( const file of files ) {
     const key = file.path;
     const remote = published[ key ];
-    if ( remote == null) {
+    if ( remote == null ) {
       operations.push({ type: "add", key, file });
       delete published[ key ];
     } else if ( file.hash16 != remote.ETag ) {
@@ -97,47 +102,44 @@ const sync = async function( config, files ) {
     }
   }
 
-
-  // anything left in published has no local counterpart, so delete it
+  // Anything left in published has no local counterpart, so delete it.
   for ( const key in published ) {
     operations.push({ type: "delete", key });
   }
 
-  
-  // Process operations
-  if (operations.length > 0 ) {  
-    for ( const operation of operations ) {  
+  // Process operations.
+  if ( operations.length > 0 ) {
+    for ( const operation of operations ) {
       if ( operation.type === "add" ) {
         console.log( `... add [ ${ operation.key } ]` );
 
-        await S3.putObject({
-          Bucket: bucket,
-          Key: operation.key,
-          ContentMD5: operation.file.hash64,
-          ContentType: operation.file.type,
-          Body: operation.file.content
+        await s3.putObject({
+          bucket,
+          key: operation.key,
+          contentMD5: operation.file.hash64,
+          contentType: operation.file.type,
+          body: operation.file.content
         });
 
       } else if ( operation.type === "update" ) {
         console.log( `... update [ ${ operation.key } ]` );
 
-        await S3.putObject({
-          Bucket: bucket,
-          Key: operation.key,
-          ContentMD5: operation.file.hash64,
-          ContentType: operation.file.type,
-          Body: operation.file.content
+        await s3.putObject({
+          bucket,
+          key: operation.key,
+          contentMD5: operation.file.hash64,
+          contentType: operation.file.type,
+          body: operation.file.content
         });
-      
+
       } else if ( operation.type === "delete" ) {
         console.log( `... delete [ ${ operation.key } ]` );
-        await S3.deleteObject( bucket, operation.key );
+        await s3.deleteObject( bucket, operation.key );
       }
     }
   } else {
     console.log( "No file sync required." );
   }
-
 };
 
 export {
@@ -145,4 +147,4 @@ export {
   deploy,
   teardown,
   sync
-}
+};
